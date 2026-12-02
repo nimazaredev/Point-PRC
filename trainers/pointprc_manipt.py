@@ -33,7 +33,7 @@ class CustomULIP_ManiPT(nn.Module):
         tau = cfg.TRAINER.PointPRC_ManiPT.TAU
         self.tau = tau
 
-    def forward(self, pts, label=None):
+    def forward(self, pts, label=None, z_override=None):
         """
         `pts` can be a batch of any size (the trainer concatenates the rotated views
         along the batch dimension). Text features do not depend on the views and are
@@ -51,8 +51,12 @@ class CustomULIP_ManiPT(nn.Module):
         fixed_embeddings = self.prompt_learner.fixed_embeddings            # (C, D), also used as w
         z_txt = fixed_embeddings / fixed_embeddings.norm(dim=-1, keepdim=True)
         with torch.no_grad():
-            z_3d_raw = self.prompt_learner.frozen_point_encoder(pts) @ self.pc_projection
-            z_3d = z_3d_raw / z_3d_raw.norm(dim=-1, keepdim=True)
+            if z_override is not None:
+                # FUSE_CLEAN_Z: use the frozen feature of the CLEAN input (already L2-normalised, (B, D))
+                z_3d = z_override
+            else:
+                z_3d_raw = self.prompt_learner.frozen_point_encoder(pts) @ self.pc_projection
+                z_3d = z_3d_raw / z_3d_raw.norm(dim=-1, keepdim=True)
  
         # --- Normalized Additive Fusion ---
         f_3d = self.fusion(z_3d, h_3d)
@@ -130,6 +134,7 @@ class PointPRC_ManiPT(TrainerX):
         self.gamma_s = float(rc.GAMMA_S)
         self.gamma_inv = float(rc.GAMMA_INV)
         self.anchor_clean = bool(rc.ANCHOR_CLEAN)
+        self.fuse_clean_z = bool(rc.FUSE_CLEAN_Z)   # True: fusion uses z(P) of the clean input instead of z(P~)
         self.aug_mode = rc.AUG_MODE
         self.aug_ops = tuple(o.strip() for o in rc.AUG_OPS.split(",") if o.strip())
 
@@ -163,6 +168,9 @@ class PointPRC_ManiPT(TrainerX):
         self._test_split = None
         print(f"[Rot] train mode={self.rot_mode} (max {rc.ROT_MAX_DEG} deg, axis {rc.ROT_AXIS}), "
               f"gamma_s={self.gamma_s}, gamma_inv={self.gamma_inv}, test mode={self.test_rot_mode}")
+        print(f"[Aug] aug_mode={self.aug_mode} | scale mode={rc.SCALE_MODE} [{rc.SCALE_MIN}, {rc.SCALE_MAX}] "
+              f"vol_preserve={rc.SCALE_VOL_PRESERVE} | jitter_std={rc.JITTER_STD} | n_views={rc.N_VIEWS} "
+              f"(clean={rc.N_CLEAN_VIEWS}) | anchor_clean={self.anchor_clean} | fuse_clean_z={self.fuse_clean_z}")
     
     
     def _make_views(self, pts):
@@ -200,20 +208,25 @@ class PointPRC_ManiPT(TrainerX):
         x = torch.cat(views, dim=0) if V > 1 else views[0]
         y = label.repeat(V) if V > 1 else label
  
-        out = self.model(x, y)
+        # canonical anchor: frozen feature of the ORIGINAL (unrotated / unscaled) input.
+        # Computed BEFORE the forward pass so that it can also be used inside the fusion (FUSE_CLEAN_Z).
+        z_clean = None
+        if self.anchor_clean or self.fuse_clean_z:
+            with torch.no_grad():
+                m = self.model.module if isinstance(self.model, nn.DataParallel) else self.model
+                zc = m.prompt_learner.frozen_point_encoder(pts) @ m.pc_projection
+                z_clean = zc / zc.norm(dim=-1, keepdim=True)          # (B, D)
+
+        # FUSE_CLEAN_Z: f = normalize(z(P) + h(P~)) -> every view is fused with the CLEAN frozen feature.
+        # x = cat(views) along dim 0, so the clean feature is repeated V times in the same order.
+        z_override = z_clean.repeat(V, 1) if (self.fuse_clean_z and z_clean is not None) else None
+
+        out = self.model(x, y, z_override=z_override)
         f3 = out["f_3d"].chunk(V)
         z3 = out["z_3d"].chunk(V)
         h3 = out["h_3d"].chunk(V)
         lg = out["logits"].chunk(V)
         yy = y.chunk(V)
-
-        # canonical anchor: frozen feature of the ORIGINAL (unrotated) input
-        z_clean = None
-        if self.anchor_clean:
-            with torch.no_grad():
-                m = self.model.module if isinstance(self.model, nn.DataParallel) else self.model
-                zc = m.prompt_learner.frozen_point_encoder(pts) @ m.pc_projection
-                z_clean = zc / zc.norm(dim=-1, keepdim=True)          # (B, D)
 
         # L_aug = mean_j [CE_j + lam (L3D_j + Ltxt)]   (same views for E1..E4)
         tot, ce, l3d, ltxt = 0.0, 0.0, 0.0, 0.0
