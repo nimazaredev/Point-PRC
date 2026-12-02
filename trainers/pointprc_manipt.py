@@ -33,7 +33,7 @@ class CustomULIP_ManiPT(nn.Module):
         tau = cfg.TRAINER.PointPRC_ManiPT.TAU
         self.tau = tau
 
-    def forward(self, pts, label=None, z_override=None):
+    def forward(self, pts, label=None, z_override=None, need_z_view=False):
         """
         `pts` can be a batch of any size (the trainer concatenates the rotated views
         along the batch dimension). Text features do not depend on the views and are
@@ -54,9 +54,16 @@ class CustomULIP_ManiPT(nn.Module):
             if z_override is not None:
                 # FUSE_CLEAN_Z: use the frozen feature of the CLEAN input (already L2-normalised, (B, D))
                 z_3d = z_override
+                z_view = z_3d
+                if need_z_view:
+                    # frozen feature of the ACTUAL (scaled) view; only needed when fusing with the clean z
+                    # while the anchor must stay z(P~)  (FUSE_CLEAN_Z=True, ANCHOR_CLEAN=False)
+                    zv_raw = self.prompt_learner.frozen_point_encoder(pts) @ self.pc_projection
+                    z_view = zv_raw / zv_raw.norm(dim=-1, keepdim=True)
             else:
                 z_3d_raw = self.prompt_learner.frozen_point_encoder(pts) @ self.pc_projection
                 z_3d = z_3d_raw / z_3d_raw.norm(dim=-1, keepdim=True)
+                z_view = z_3d
  
         # --- Normalized Additive Fusion ---
         f_3d = self.fusion(z_3d, h_3d)
@@ -65,7 +72,7 @@ class CustomULIP_ManiPT(nn.Module):
  
         if self.prompt_learner.training:
             return {
-                "f_3d": f_3d, "z_3d": z_3d, "h_3d": h_3d,
+                "f_3d": f_3d, "z_3d": z_3d, "z_view": z_view, "h_3d": h_3d,
                 "f_txt": f_txt, "w_txt": z_txt,
                 "logits": logits,
             }
@@ -221,9 +228,11 @@ class PointPRC_ManiPT(TrainerX):
         # x = cat(views) along dim 0, so the clean feature is repeated V times in the same order.
         z_override = z_clean.repeat(V, 1) if (self.fuse_clean_z and z_clean is not None) else None
 
-        out = self.model(x, y, z_override=z_override)
+        out = self.model(x, y, z_override=z_override,
+                         need_z_view=(self.fuse_clean_z and not self.anchor_clean))
         f3 = out["f_3d"].chunk(V)
         z3 = out["z_3d"].chunk(V)
+        zv = out["z_view"].chunk(V)      # frozen feature of the actual view (== z3 unless FUSE_CLEAN_Z)
         h3 = out["h_3d"].chunk(V)
         lg = out["logits"].chunk(V)
         yy = y.chunk(V)
@@ -231,7 +240,7 @@ class PointPRC_ManiPT(TrainerX):
         # L_aug = mean_j [CE_j + lam (L3D_j + Ltxt)]   (same views for E1..E4)
         tot, ce, l3d, ltxt = 0.0, 0.0, 0.0, 0.0
         for j in range(V):
-            anchor = z_clean if z_clean is not None else z3[j]
+            anchor = z_clean if self.anchor_clean else zv[j]
             t, c, a, b = self.criterion(f3[j], anchor, out["f_txt"], out["w_txt"], lg[j], yy[j])
             tot, ce, l3d, ltxt = tot + t, ce + c, l3d + a, ltxt + b
         total = tot / V
