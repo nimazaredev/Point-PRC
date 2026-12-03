@@ -32,6 +32,7 @@ class CustomULIP_ManiPT(nn.Module):
         self.fusion = NormalizedAdditiveFusion(eps=1e-8)
         tau = cfg.TRAINER.PointPRC_ManiPT.TAU
         self.tau = tau
+        self.ce_only = bool(cfg.TRAINER.PointPRC_ManiPT.CE_ONLY)
 
     def forward(self, pts, label=None, z_override=None, need_z_view=False):
         """
@@ -46,6 +47,12 @@ class CustomULIP_ManiPT(nn.Module):
  
         h_3d_raw = self.point_encoder(pts) @ self.pc_projection            # (B, D)
         h_3d = h_3d_raw / h_3d_raw.norm(dim=-1, keepdim=True)
+        if self.ce_only:
+            # plain CE baseline: logits from prompt-adapted features only (no fusion, no frozen branch)
+            ce_logits = self.logit_scale.exp() * (h_3d @ h_txt.t())
+            if self.prompt_learner.training:
+                return {"logits": ce_logits}
+            return ce_logits
  
         # --- frozen (z_*) features, computed on the SAME (possibly rotated) input ---
         fixed_embeddings = self.prompt_learner.fixed_embeddings            # (C, D), also used as w
@@ -210,6 +217,11 @@ class PointPRC_ManiPT(TrainerX):
         return self.gamma_s
  
     def _compute_loss(self, pts, label):
+        if self.cfg.TRAINER.PointPRC_ManiPT.CE_ONLY:
+            out = self.model(pts, label)
+            ce = F.cross_entropy(out["logits"], label)
+            return ce, {"loss": ce.item(), "l_ce": ce.item()}
+
         views = self._make_views(pts)
         V = len(views)
         x = torch.cat(views, dim=0) if V > 1 else views[0]

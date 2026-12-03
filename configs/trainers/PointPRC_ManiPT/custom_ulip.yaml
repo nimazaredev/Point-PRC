@@ -53,6 +53,7 @@ TRAINER:
     PROMPT_DEPTH_TEXT: 9
     PROMPT_TYPE: "manual64"
     NO_TDC: False
+    CE_ONLY: False              # True: plain CE only (no fusion, no ManiPT/rotation/aug losses)
     LAMBDA_REG: 1.0
     TAU: 100.0
     D_PCA: 64

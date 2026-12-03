@@ -196,6 +196,7 @@ def extend_cfg(cfg):
     cfg.TRAINER.PointPRC_ManiPT.SCALE_VOL_PRESERVE = False
     cfg.TRAINER.PointPRC_ManiPT.JITTER_STD = 0.0
     cfg.TRAINER.PointPRC_ManiPT.FUSE_CLEAN_Z = False   # True: fusion uses the frozen feature of the CLEAN input
+    cfg.TRAINER.PointPRC_ManiPT.CE_ONLY = False        # True: plain CE on prompt-adapted features (no fusion, no regularizers)
 
     # Config for independent Vision Language prompting (independent-vlp)
     cfg.TRAINER.IVLP = CN()

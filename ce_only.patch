@@ -1,0 +1,58 @@
+diff --git a/configs/trainers/PointPRC_ManiPT/custom_ulip.yaml b/configs/trainers/PointPRC_ManiPT/custom_ulip.yaml
+index b17066a..743560a 100644
+--- a/configs/trainers/PointPRC_ManiPT/custom_ulip.yaml
++++ b/configs/trainers/PointPRC_ManiPT/custom_ulip.yaml
+@@ -1,5 +1,6 @@
+     PROMPT_DEPTH_TEXT: 9
+     PROMPT_TYPE: "manual64"
+     NO_TDC: False
++    CE_ONLY: False              # True: plain CE only (no fusion, no ManiPT/rotation/aug losses)
+     LAMBDA_REG: 1.0
+     TAU: 100.0
+diff --git a/train.py b/train.py
+index d6f78b5..519dc10 100644
+--- a/train.py
++++ b/train.py
+@@ -2,6 +2,7 @@ import x
+     cfg.TRAINER.PointPRC_ManiPT.SCALE_VOL_PRESERVE = False
+     cfg.TRAINER.PointPRC_ManiPT.JITTER_STD = 0.0
+     cfg.TRAINER.PointPRC_ManiPT.FUSE_CLEAN_Z = False   # True: fusion uses the frozen feature of the CLEAN input
++    cfg.TRAINER.PointPRC_ManiPT.CE_ONLY = False        # True: plain CE on prompt-adapted features (no fusion, no regularizers)
+ 
+     # Config for independent Vision Language prompting (independent-vlp)
+     cfg.TRAINER.IVLP = CN()
+diff --git a/trainers/pointprc_manipt.py b/trainers/pointprc_manipt.py
+index 13b9d1c..89eed3e 100644
+--- a/trainers/pointprc_manipt.py
++++ b/trainers/pointprc_manipt.py
+@@ -3,12 +3,19 @@ class A:
+         self.fusion = NormalizedAdditiveFusion(eps=1e-8)
+         tau = cfg.TRAINER.PointPRC_ManiPT.TAU
+         self.tau = tau
++        self.ce_only = bool(cfg.TRAINER.PointPRC_ManiPT.CE_ONLY)
+ 
+     def forward(self, pts, label=None, z_override=None, need_z_view=False):
+         h_txt = h_txt_raw / h_txt_raw.norm(dim=-1, keepdim=True)
+  
+         h_3d_raw = self.point_encoder(pts) @ self.pc_projection            # (B, D)
+         h_3d = h_3d_raw / h_3d_raw.norm(dim=-1, keepdim=True)
++        if self.ce_only:
++            # plain CE baseline: logits from prompt-adapted features only (no fusion, no frozen branch)
++            ce_logits = self.logit_scale.exp() * (h_3d @ h_txt.t())
++            if self.prompt_learner.training:
++                return {"logits": ce_logits}
++            return ce_logits
+  
+         # --- frozen (z_*) features, computed on the SAME (possibly rotated) input ---
+         fixed_embeddings = self.prompt_learner.fixed_embeddings            # (C, D), also used as w
+@@ -17,5 +24,10 @@ class A:
+         return self.gamma_s
+  
+     def _compute_loss(self, pts, label):
++        if self.cfg.TRAINER.PointPRC_ManiPT.CE_ONLY:
++            out = self.model(pts, label)
++            ce = F.cross_entropy(out["logits"], label)
++            return ce, {"loss": ce.item(), "l_ce": ce.item()}
++
+         views = self._make_views(pts)
+         V = len(views)
